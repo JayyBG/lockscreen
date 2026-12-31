@@ -7,18 +7,22 @@
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #000 url(poster.jpg) center / cover no-repeat; }
   video { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+  #bar { position: fixed; left: 0; bottom: 0; height: 4px; width: 0; background: #fff; z-index: 8; }
   #log { position: fixed; left: 16px; right: 16px; top: 40%; font: 14px/1.4 monospace; color: #fff; background: rgba(0,0,0,.7); padding: 10px; white-space: pre-wrap; z-index: 9; }
 </style>
 </head>
 <body>
+<div id="bar"></div>
 <script>
-  // The video is downloaded once and played from memory. When the screen locks,
-  // iOS can throw the player away and leave it black, so on every wake the old
-  // player is replaced by a new one. If that fails twice, the page reloads.
-  var FILE = 'loop.mp4';
+  // The video is downloaded once (white bar = progress) and played from memory.
+  // iOS can throw the player away while the screen is locked, so after a wake,
+  // or whenever playback is stuck, the player is replaced by a fresh one.
+  // The player is always visible: iOS may refuse to start a hidden one.
+  var FILE = 'loop.mp4', bar = document.getElementById('bar');
   var v = null, url = null, blob = null, loading = false;
-  var lastFrame = Date.now(), lastDraw = Date.now(), lastBuild = 0;
-  var wakes = 0, rebuilds = 0, fails = 0, lastError = 'none';
+  var lastBuild = 0, lastMove = Date.now(), lastTime = -1;
+  var lastTick = Date.now(), lastDraw = 0, lastFrame = 0;
+  var wakes = 0, players = 0, fails = 0, why = '-', lastError = 'none';
 
   function play() {
     if (!v) return;
@@ -26,16 +30,31 @@
     if (p && p.catch) p.catch(function (e) { lastError = e.name; });
   }
 
+  function read(r) {
+    var total = +r.headers.get('content-length');
+    if (!r.body || !r.body.getReader || !total) return r.blob();
+    var rd = r.body.getReader(), parts = [], got = 0;
+    return (function next() {
+      return rd.read().then(function (x) {
+        if (x.done) return new Blob(parts);
+        parts.push(x.value); got += x.value.length;
+        bar.style.width = Math.min(100, got / total * 100) + '%';
+        return next();
+      });
+    })();
+  }
+
   function load() {
     if (loading) return;
     loading = true;
     fetch(FILE, { cache: 'force-cache' }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.blob();
+      return read(r);
     }).then(function (b) {
       loading = false;
+      bar.style.width = 0;
       blob = new Blob([b], { type: 'video/mp4' });
-      build();
+      build('loaded');
     }).catch(function (e) {
       loading = false;
       lastError = e.message;
@@ -43,78 +62,85 @@
     });
   }
 
-  function drop() {
-    if (v) { v.onpause = v.onerror = v.oncanplay = v.ontimeupdate = null; v.removeAttribute('src'); v.load(); v.remove(); v = null; }
-    if (url) { URL.revokeObjectURL(url); url = null; }
-  }
-
-  function build() {
-    drop();                       // the still image shows until the new player starts
-    lastBuild = lastFrame = Date.now();
+  function build(reason) {
     if (!blob) { load(); return; }
-    rebuilds++;
-    var n = document.createElement('video');
-    n.muted = n.defaultMuted = n.loop = n.autoplay = n.playsInline = true;
-    ['muted', 'playsinline', 'webkit-playsinline'].forEach(function (a) { n.setAttribute(a, ''); });
-    n.style.opacity = 0;
-    function frame() {
-      if (n !== v) return;
-      n.style.opacity = 1;
-      lastFrame = Date.now();
-      if (Date.now() - lastBuild > 3000) fails = 0;
-      if (n.requestVideoFrameCallback) n.requestVideoFrameCallback(frame);
-    }
-    if (n.requestVideoFrameCallback) n.requestVideoFrameCallback(frame);
-    else n.ontimeupdate = function () { if (n.currentTime > 0) frame(); };
+    why = reason; players++;
+    var old = v, oldUrl = url, n = document.createElement('video');
+    n.muted = n.defaultMuted = true;
+    ['muted', 'loop', 'autoplay', 'playsinline', 'webkit-playsinline'].forEach(function (a) { n.setAttribute(a, ''); });
+    n.preload = 'auto';
+    n.poster = 'poster.jpg';
     n.oncanplay = play;
-    n.onpause = function () { setTimeout(play, 100); };
-    n.onerror = function () { lastError = 'media ' + (n.error && n.error.code); blob = null; };
-    v = n;
+    n.onended = function () { n.currentTime = 0; play(); };
+    n.onpause = function () { if (n === v) setTimeout(play, 100); };
+    n.onerror = function () { if (n === v) { lastError = 'media ' + (n.error && n.error.code); blob = null; } };
+    lastFrame = 0;
+    (function watch() {
+      if (n.requestVideoFrameCallback) n.requestVideoFrameCallback(function () {
+        if (n === v) { lastFrame = Date.now(); watch(); }
+      });
+    })();
+    v = n; lastTime = -1; lastBuild = lastMove = Date.now();
     n.src = url = URL.createObjectURL(blob);
     document.body.appendChild(n);
     play();
+    if (old) { old.onpause = old.onerror = old.oncanplay = old.onended = null; old.removeAttribute('src'); old.load(); old.remove(); URL.revokeObjectURL(oldUrl); }
   }
 
-  function wake() {
-    if (loading || Date.now() - lastBuild < 1000) return;
+  function wake(reason) {
+    if (loading || Date.now() - lastBuild < 5000) return;
     wakes++; fails = 0;
-    build();
+    build(reason);
   }
 
-  // The browser stops drawing while the screen is off; a gap means we just woke up.
-  (function draw() {
-    var now = Date.now(), gap = now - lastDraw;
-    lastDraw = now;
-    if (gap > 1500) wake();
-    requestAnimationFrame(draw);
-  })();
-  document.addEventListener('visibilitychange', function () { if (!document.hidden) wake(); });
-  window.addEventListener('pageshow', function (e) { if (e.persisted) wake(); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) wake('visible'); });
+  window.addEventListener('pageshow', function (e) { if (e.persisted) wake('pageshow'); });
   document.addEventListener('touchstart', play);
 
-  // Safety net: screen is on, but no new video frames.
-  setInterval(function () {
+  (function draw() {
     var now = Date.now();
-    if (loading || now - lastDraw > 1000 || now - lastFrame < 3000) return;
-    if (++fails > 2) {
+    if (lastDraw && now - lastDraw > 3000) wake('screen on');
+    lastDraw = now;
+    requestAnimationFrame(draw);
+  })();
+
+  setInterval(function () {
+    var now = Date.now(), gap = now - lastTick;
+    lastTick = now;
+    if (loading || !v) return;
+    if (gap > 5000) { wake('resumed'); return; }
+
+    var t = v.currentTime;
+    if (t !== lastTime) { lastTime = t; lastMove = now; }
+    // Frames only count as stuck once this player has shown some.
+    var noTime = now - lastMove > 4000;
+    var noFrames = lastFrame && now - lastFrame > 4000;
+    if (!noTime && !noFrames) { if (now - lastBuild > 8000) fails = 0; return; }
+
+    play();
+    if (now - lastBuild < Math.min(30000, 5000 * Math.pow(2, fails))) return;
+    fails++;
+    if (fails > 3 && now - lastDraw < 1000) {
       var before = +(location.hash.split('r=')[1] || 0);
-      if (now - before > 20000) {
+      if (now - before > 60000) {
         history.replaceState(null, '', location.pathname + location.search + '#r=' + now);
         location.reload();
+        return;
       }
-      return;
     }
-    build();
+    build(noTime ? 'stuck' : 'no frames');
   }, 1000);
 
   load();
 
   if (location.search.indexOf('debug') > -1) {
     var log = document.createElement('div'); log.id = 'log'; document.body.appendChild(log);
+    var ago = function (x) { return x ? ((Date.now() - x) / 1000).toFixed(1) + 's ago' : 'never'; };
     setInterval(function () {
-      log.textContent = 'loading: ' + loading + '\ntime: ' + (v ? v.currentTime.toFixed(1) : '-') +
-        '\nlast frame: ' + ((Date.now() - lastFrame) / 1000).toFixed(1) + 's ago\nwakes: ' + wakes +
-        '\nplayers: ' + rebuilds + '\nfails: ' + fails + '\nhidden: ' + document.hidden + '\nerror: ' + lastError;
+      log.textContent = 'v5\nloading: ' + loading + ' ' + bar.style.width + '\ntime: ' + (v ? v.currentTime.toFixed(1) : '-') +
+        '\npaused: ' + (v && v.paused) + '\nready: ' + (v && v.readyState) + '\nlast frame: ' + ago(lastFrame) +
+        '\nlast draw: ' + ago(lastDraw) + '\nwakes: ' + wakes + '\nplayers: ' + players + ' (' + why + ')\nfails: ' + fails +
+        '\nhidden: ' + document.hidden + '\nerror: ' + lastError;
     }, 500);
   }
 </script>
