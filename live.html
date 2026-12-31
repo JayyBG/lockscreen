@@ -6,105 +6,171 @@
 <title>Lock screen</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #000 url(poster.jpg) center / cover no-repeat; }
-  video { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+  canvas { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+  #bar { position: fixed; left: 0; bottom: 0; height: 4px; width: 0; background: #fff; z-index: 8; }
   #log { position: fixed; left: 16px; right: 16px; top: 40%; font: 14px/1.4 monospace; color: #fff; background: rgba(0,0,0,.7); padding: 10px; white-space: pre-wrap; z-index: 9; }
 </style>
 </head>
 <body>
-<video id="v" loop muted autoplay playsinline webkit-playsinline preload="auto"></video>
+<div id="bar"></div>
 <script>
-  // Download the whole video first, then play it from memory, so looping
-  // never has to wait for the network. If anything pauses it, start it again.
-  var FILE = 'loop.mp4';
-  var v = document.getElementById('v');
-  var source = 'downloading', loops = 0, pauses = 0, lastError = 'none', last = -1, still = 0;
-  v.muted = true;
+  // iOS blocks this page from auto-playing a <video>, so there isn't one.
+  // The page decodes the frames itself (WebCodecs) and draws them on a canvas,
+  // which needs no autoplay permission. White bar = download progress.
+  var FILE = 'frames-1.bin', FPS = 60, CODEC = 'avc1.64002a', AHEAD = 8;
+  var bar = document.getElementById('bar');
+  var chunks = null, state = 'downloading', lastError = 'none';
+  var canvas = null, ctx = null, dec = null, queue = [];
+  var next = 0, t0 = 0, retryAt = 0, lastDraw = 0;
+  var born = Date.now(), lastShown = 0, shown = 0, restarts = 0;
 
-  function play() {
-    if (!v.src) return;
-    var p = v.play();
-    if (p && p.catch) p.catch(function (e) { lastError = e.name; });
+  // ---- download (kept in the browser's cache so a refresh doesn't redo it) ----
+  function readAll(r) {
+    var total = +r.headers.get('content-length');
+    if (!r.body || !r.body.getReader || !total) return r.arrayBuffer();
+    var rd = r.body.getReader(), parts = [], got = 0;
+    return (function more() {
+      return rd.read().then(function (x) {
+        if (x.done) return new Blob(parts).arrayBuffer();
+        parts.push(x.value); got += x.value.length;
+        bar.style.width = Math.min(100, got / total * 100) + '%';
+        return more();
+      });
+    })();
   }
 
-  function start(url, name) { source = name; v.src = url; play(); }
-
-  fetch(FILE).then(function (r) {
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return r.blob();
-  }).then(function (b) {
-    start(URL.createObjectURL(new Blob([b], { type: 'video/mp4' })), 'memory');
-  }).catch(function (e) {
-    lastError = e.message;
-    start(FILE, 'network');
-  });
-
-  v.addEventListener('error', function () {
-    lastError = 'media ' + (v.error && v.error.code);
-    if (source === 'memory') start(FILE, 'network');
-  });
-  v.addEventListener('canplay', play);
-  v.addEventListener('ended', function () { v.currentTime = 0; play(); });
-  v.addEventListener('pause', function () { pauses++; setTimeout(play, 100); });
-  document.addEventListener('visibilitychange', play);
-  window.addEventListener('pageshow', play);
-  window.addEventListener('focus', play);
-  document.addEventListener('touchstart', play);
-
-  setInterval(function () {
-    var t = v.currentTime;
-    if (t < last - 1) loops++;
-    if (t !== last) { last = t; still = 0; return; }
-    still++;
-    play();
-    // Stuck although it claims to be playing: nudge it.
-    if (still % 4 === 0 && v.readyState >= 2) v.currentTime = t > v.duration - 0.5 ? 0 : t + 0.05;
-  }, 1000);
-
-  // ---- Added to the version that worked: refresh the page after a wake ----
-  var born = Date.now(), tick = born, drawn = 0, frame = 0, moved = 0, prev = 0;
-
-  function refresh(why, minGap) {
-    var now = Date.now(), before = +(location.hash.split('r=')[1] || 0);
-    if (now - born < 5000 || now - before < minGap) return;
-    history.replaceState(null, '', location.pathname + location.search + '#' + why + '&r=' + now);
-    location.reload();
+  function download() {
+    return fetch(FILE).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return readAll(r);
+    });
   }
 
-  document.addEventListener('visibilitychange', function () { if (!document.hidden) refresh('visible', 5000); });
-  window.addEventListener('pageshow', function (e) { if (e.persisted) refresh('pageshow', 5000); });
+  async function getData() {
+    var store = null;
+    try {
+      store = await caches.open('lockscreen');
+      var hit = await store.match(FILE);
+      if (hit) return await hit.arrayBuffer();
+    } catch (e) { store = null; }
+    var buf = await download();
+    if (store) { try { await store.put(FILE, new Response(buf.slice(0))); } catch (e) {} }
+    return buf;
+  }
 
-  (function draw() {
-    var now = Date.now();
-    if (drawn && now - drawn > 3000) refresh('screen-on', 15000);
-    drawn = now;
+  // File layout: count, then one uint32 per frame (top bit = keyframe, rest = size), then the frames.
+  function unpack(buf) {
+    var dv = new DataView(buf), n = dv.getUint32(0, true), pos = 4 + n * 4, out = [];
+    for (var i = 0; i < n; i++) {
+      var x = dv.getUint32(4 + i * 4, true), size = x & 0x7fffffff;
+      out.push({ key: x >>> 31 === 1, data: new Uint8Array(buf, pos, size) });
+      pos += size;
+    }
+    if (pos !== buf.byteLength) throw new Error('bad file');
+    return out;
+  }
+
+  function load() {
+    state = 'downloading';
+    getData().then(function (buf) {
+      bar.style.width = 0;
+      chunks = unpack(buf);
+      state = 'ready';
+    }).catch(function (e) {
+      lastError = 'load: ' + e.message;
+      try { caches.delete('lockscreen'); } catch (x) {}
+      setTimeout(load, 5000);
+    });
+  }
+
+  // ---- playback ----
+  function stop() {
+    queue.forEach(function (f) { f.close(); });
+    queue = [];
+    if (dec) { var d = dec; dec = null; try { d.close(); } catch (e) {} }
+  }
+
+  function start() {
+    stop();
+    restarts++;
+    // A new canvas too: iOS can wipe the old one while the screen is off.
+    var c = document.createElement('canvas');
+    c.width = 1080; c.height = 1920;
+    var old = canvas;
+    canvas = c; ctx = null;
+    c.ready = function () { document.body.appendChild(c); if (old) old.remove(); c.ready = null; };
+
+    var i = next % chunks.length;           // carry on from the nearest keyframe
+    while (!chunks[i].key) i--;
+    next = i; t0 = 0;
+
+    var d = new VideoDecoder({
+      output: function (f) { if (d === dec) queue.push(f); else f.close(); },
+      error: function (e) { if (d === dec) fail(e); }
+    });
+    dec = d;
+    d.configure({ codec: CODEC, codedWidth: 1080, codedHeight: 1920, optimizeForLatency: true });
+    state = 'playing';
+    lastShown = Date.now();
+  }
+
+  function fail(e) {
+    lastError = 'decode: ' + (e.message || e.name);
+    state = 'retrying';
+    stop();
+    retryAt = Date.now() + 1000;
+  }
+
+  function step(now) {
+    if (!chunks || now < retryAt) return;
+    if (typeof VideoDecoder === 'undefined') { state = 'not supported'; return; }
+    if (!dec || dec.state === 'closed') start();
+    if (now - lastShown > 3000) { start(); }
+
+    while (dec.decodeQueueSize + queue.length < AHEAD && next * 1e6 / FPS - (queue.length ? queue[0].timestamp : shownTs) < AHEAD * 2 * 1e6 / FPS) {
+      var c = chunks[next % chunks.length];
+      dec.decode(new EncodedVideoChunk({ type: c.key ? 'key' : 'delta', timestamp: Math.round(next * 1e6 / FPS), data: c.data }));
+      next++;
+    }
+    if (!queue.length) return;
+
+    var first = queue[0].timestamp;
+    if (!t0) t0 = now - first / 1000;
+    var due = (now - t0) * 1000, f = null;
+    if (due - first > 250000) { t0 = now - first / 1000; due = first; }   // fell behind: don't rush to catch up
+    while (queue.length && queue[0].timestamp <= due + 4000) { if (f) f.close(); f = queue.shift(); }
+    if (!f) return;
+    if (!ctx) ctx = canvas.getContext('2d', { alpha: false });
+    ctx.drawImage(f, 0, 0, 1080, 1920);
+    shownTs = f.timestamp;
+    f.close();
+    if (canvas.ready) canvas.ready();
+    shown++; lastShown = now;
+  }
+  var shownTs = 0;
+
+  function draw() {
     requestAnimationFrame(draw);
-  })();
+    var now = Date.now(), gap = lastDraw ? now - lastDraw : 0;
+    lastDraw = now;
+    try {
+      if (gap > 1500 && chunks && dec) start();      // the screen was off
+      step(now);
+    } catch (e) { fail(e); }
+  }
 
-  (function watch() {
-    if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(function () { frame = Date.now(); watch(); });
-  })();
+  load();
+  draw();
 
-  setInterval(function () {
-    var now = Date.now(), gap = now - tick;
-    tick = now;
-    if (Math.abs(v.currentTime - prev) > 0.3 && v.currentTime > 0) moved = now;   // ignores tiny nudges
-    prev = v.currentTime;
-    if (gap > 5000) refresh('resumed', 5000);
-    else if (moved && now - moved > 8000) refresh('stopped', 30000);
-    else if (frame && now - frame > 8000) refresh('no-frames', 30000);
-  }, 1000);
-
-  // ---- If the video isn't moving after 20 seconds, say why on screen ----
+  // ---- if nothing has moved for 15 seconds, say why on screen ----
   var debug = location.search.indexOf('debug') > -1, log = null;
-  var ago = function (x) { return x ? ((Date.now() - x) / 1000).toFixed(0) + 's ago' : 'never'; };
   setInterval(function () {
-    var bad = Date.now() - Math.max(born, moved) > 20000;
+    var now = Date.now(), bad = now - Math.max(born, shown ? lastShown : 0) > 15000 || (restarts > 5 && !shown);
     if (!debug && !bad) { if (log) { log.remove(); log = null; } return; }
     if (!log) { log = document.createElement('div'); log.id = 'log'; document.body.appendChild(log); }
-    log.textContent = 'v6 - page open: ' + ago(born) + '\nvideo: ' + source + '\ntime: ' + v.currentTime.toFixed(1) +
-      '\npaused: ' + v.paused + ' (' + pauses + 'x)\nready: ' + v.readyState + '/' + v.networkState + '\nlast moved: ' + ago(moved) +
-      '\nlast frame: ' + ago(frame) + '\nlast draw: ' + ago(drawn) + '\nhidden: ' + document.hidden +
-      '\nlast refresh: ' + (location.hash || 'none') + '\nerror: ' + lastError;
+    log.textContent = 'v7 - ' + state + ' ' + (bar.style.width || '') + '\nopen: ' + Math.round((now - born) / 1000) + 's' +
+      '\nframes drawn: ' + shown + '\nposition: ' + (shownTs / 1e6).toFixed(1) + 's\nwaiting: ' + queue.length + ' / ' + (dec ? dec.decodeQueueSize + ' ' + dec.state : 'no decoder') +
+      '\nstarts: ' + restarts + '\ndecoder: ' + (typeof VideoDecoder) + '\nerror: ' + lastError;
   }, 500);
 </script>
 </body>
