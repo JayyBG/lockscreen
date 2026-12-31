@@ -6,19 +6,64 @@
 <title>Lock screen</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
-  video { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+  video, img { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+  #log { position: fixed; left: 16px; right: 16px; top: 45%; font: 14px/1.4 monospace; color: #fff; background: rgba(0,0,0,.7); padding: 10px; white-space: pre-wrap; z-index: 9; }
 </style>
 </head>
 <body>
 <video id="v" src="wallpaper.mp4" autoplay loop muted playsinline webkit-playsinline preload="auto"></video>
 <script>
-  var v = document.getElementById('v');
+  // 1. Play the full-quality video.
+  // 2. If autoplay is blocked or it isn't moving after a few seconds, show the
+  //    light copy as an animated image (Safari can do this, and images don't
+  //    fall under the video autoplay rules).
+  // 3. If the image doesn't work either, play the light copy as a video.
+  var v = document.getElementById('v'), stage = 'full', last = -1, still = 0, lastError = 'none';
   v.muted = true;
-  function play() { var p = v.play(); if (p && p.catch) p.catch(function () {}); }
-  play();
+
+  function play() {
+    if (stage === 'image') return;
+    var p = v.play();
+    if (p && p.catch) p.catch(function (e) {
+      lastError = e.name;
+      if (e.name === 'NotAllowedError') fallback();
+    });
+  }
+
+  function fallback() {
+    if (stage !== 'full') return;
+    stage = 'loading image';
+    var img = new Image();
+    img.onload = function () {
+      stage = 'image';
+      document.body.appendChild(img);
+      v.pause();
+    };
+    img.onerror = function () { stage = 'light video'; v.src = 'light.mp4'; play(); };
+    img.src = 'light.mp4';
+  }
+
   v.addEventListener('canplay', play);
-  document.addEventListener('visibilitychange', function () { if (!document.hidden) play(); });
+  v.addEventListener('error', fallback);
+  document.addEventListener('visibilitychange', play);
   document.addEventListener('touchstart', play);
+  play();
+
+  setInterval(function () {
+    if (stage === 'image') return;
+    if (v.currentTime !== last && v.videoWidth) { last = v.currentTime; still = 0; return; }
+    still++;
+    play();
+    if (still >= 5) fallback();
+  }, 1000);
+
+  if (location.search.indexOf('debug') > -1) {
+    var log = document.createElement('div'); log.id = 'log'; document.body.appendChild(log);
+    setInterval(function () {
+      log.textContent = 'mode: ' + stage + '\ntime: ' + v.currentTime.toFixed(1) + '\npaused: ' + v.paused +
+        '\nready: ' + v.readyState + '\nhidden: ' + document.hidden + '\nerror: ' + lastError;
+    }, 500);
+  }
 </script>
 </body>
 </html>
