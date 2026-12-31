@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Lock screen</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  video { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+</style>
+</head>
+<body>
+<video id="v" src="wallpaper.mp4" autoplay loop muted playsinline webkit-playsinline preload="auto"></video>
+<script>
+  var v = document.getElementById('v');
+  v.muted = true;
+  function play() { var p = v.play(); if (p && p.catch) p.catch(function () {}); }
+  play();
+  v.addEventListener('canplay', play);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) play(); });
+  document.addEventListener('touchstart', play);
+</script>
+</body>
+</html>
